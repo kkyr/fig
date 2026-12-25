@@ -1318,3 +1318,48 @@ func setenv(t *testing.T, key, value string) {
 	t.Helper()
 	t.Setenv(key, value)
 }
+
+type fileBackedConfig struct {
+	Bar string `json:"bar"`
+}
+
+var fileBackedConfigCalls int
+
+func (c *fileBackedConfig) UnmarshalString(s string) error {
+	fileBackedConfigCalls++
+	data, err := os.ReadFile(s)
+	if err != nil {
+		return err
+	}
+	c.Bar = strings.TrimSpace(string(data))
+	return nil
+}
+
+func TestLoadEnvOverrideStringUnmarshaler(t *testing.T) {
+	dir := t.TempDir()
+	custom := filepath.Join(dir, "custom.txt")
+	if err := os.WriteFile(custom, []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The file named in the config does not exist; the environment
+	// override replaces it, so it should never be opened.
+	config := "foo_config_file: " + filepath.Join(dir, "missing.txt") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MYAPP_FOO_CONFIG_FILE", custom)
+
+	var cfg struct {
+		Foo *fileBackedConfig `fig:"foo_config_file"`
+	}
+	fileBackedConfigCalls = 0
+	if err := Load(&cfg, Dirs(dir), UseEnv("MYAPP")); err != nil {
+		t.Fatalf("Load() = %v", err)
+	}
+	if cfg.Foo == nil || cfg.Foo.Bar != "hello" {
+		t.Errorf("Foo = %+v, want Bar %q", cfg.Foo, "hello")
+	}
+	if fileBackedConfigCalls != 1 {
+		t.Errorf("UnmarshalString called %d times, want 1", fileBackedConfigCalls)
+	}
+}

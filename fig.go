@@ -122,6 +122,7 @@ type fig struct {
 	ignoreFile  bool
 	allowNoFile bool
 	envPrefix   string
+	envApplied  map[string]bool
 }
 
 func (f *fig) Load(cfg interface{}) error {
@@ -133,6 +134,8 @@ func (f *fig) Load(cfg interface{}) error {
 	if err != nil {
 		return err
 	}
+
+	f.applyEnvOverrides(vals, cfg)
 
 	if err := f.decodeMap(vals, cfg); err != nil {
 		return err
@@ -270,6 +273,65 @@ func stringToStringUnmarshalerHook() mapstructure.DecodeHookFunc {
 	}
 }
 
+// applyEnvOverrides replaces file values with environment values for
+// StringUnmarshaler fields before the config is decoded. Decoding the
+// file value first would run UnmarshalString on a value the environment
+// is about to replace, which fails (or has side effects) when that value
+// is not usable on its own, e.g. it names a file that only exists in the
+// environment-specific deployment. Other fields keep being set from the
+// environment after decoding, as before.
+func (f *fig) applyEnvOverrides(vals map[string]interface{}, cfg interface{}) {
+	if !f.useEnv {
+		return
+	}
+	for _, field := range flattenCfg(cfg, f.tag) {
+		path := field.path(f.tag)
+		// Slice and map elements only exist after decoding.
+		if strings.Contains(path, "[") || !isStringUnmarshalerType(field.t) {
+			continue
+		}
+		val, ok := os.LookupEnv(f.formatEnvKey(path))
+		if !ok {
+			continue
+		}
+		setNestedValue(vals, strings.Split(path, "."), val)
+		if f.envApplied == nil {
+			f.envApplied = make(map[string]bool)
+		}
+		f.envApplied[path] = true
+	}
+}
+
+func isStringUnmarshalerType(t reflect.Type) bool {
+	unmarshaler := reflect.TypeOf((*StringUnmarshaler)(nil)).Elem()
+	return t.Implements(unmarshaler) || reflect.PointerTo(t).Implements(unmarshaler)
+}
+
+// setNestedValue sets val at the given path in m, creating intermediate
+// maps as needed and dropping any existing key that differs only in case,
+// since decoding matches keys case-insensitively.
+func setNestedValue(m map[string]interface{}, path []string, val string) {
+	for _, key := range path[:len(path)-1] {
+		deleteFold(m, key)
+		next, ok := m[key].(map[string]interface{})
+		if !ok {
+			next = make(map[string]interface{})
+			m[key] = next
+		}
+		m = next
+	}
+	deleteFold(m, path[len(path)-1])
+	m[path[len(path)-1]] = val
+}
+
+func deleteFold(m map[string]interface{}, key string) {
+	for k := range m {
+		if k != key && strings.EqualFold(k, key) {
+			delete(m, k)
+		}
+	}
+}
+
 // processCfg processes a cfg struct after it has been loaded from
 // the config file, by validating required fields and setting defaults
 // where applicable.
@@ -297,7 +359,7 @@ func (f *fig) processField(field *field) error {
 		return fmt.Errorf("field cannot have both a required validation and a default value")
 	}
 
-	if f.useEnv {
+	if f.useEnv && !f.envApplied[field.path(f.tag)] {
 		if err := f.setFromEnv(field.v, field.path(f.tag)); err != nil {
 			return fmt.Errorf("unable to set from env: %w", err)
 		}
